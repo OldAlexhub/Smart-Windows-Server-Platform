@@ -15,6 +15,8 @@
     "dev:server": "tsx watch apps/server/src/main.ts",
     "dev:ui": "npm run dev -w @nexus/ui",
     "build": "node scripts/build.mjs",
+    "build:signed": "node scripts/build.mjs --signed",
+    "build:local-signed": "node scripts/build.mjs --local-sign",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.json --noEmit",

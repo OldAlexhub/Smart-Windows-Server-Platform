@@ -6,6 +6,9 @@
  *   node scripts/build.mjs --no-installer
  *   node scripts/build.mjs --skip-portable # leave an in-use portable copy and its data untouched
  *   node scripts/build.mjs --installer-only # package the already staged and verified dist/app
+ *   node scripts/build.mjs --bundle-only # retry packaging the same staged app and compiled desktop
+ *   node scripts/build.mjs --signed # require trusted, timestamped Windows signatures
+ *   node scripts/build.mjs --local-sign # self-sign for PCs whose certificate trust you manage
  *
  * dist/app/ (installed to <Program Files>\Nexus Server\app):
  *   node/            node.exe + npm + corepack (runtime for Nexus and for Node applications)
@@ -16,18 +19,21 @@
  *   scripts/         service.mjs (register / upgrade / remove the Windows service)
  */
 import { execFileSync, execSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { cpSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { packagePortable } from "./package-portable.mjs";
 import { buildProcessHelper } from "./build-process-helper.mjs";
 import { stageNpm, verifyNpm } from "./stage-npm.mjs";
+import { createWindowsSigner } from "./windows-sign.mjs";
+import { prepareWindowsSigning } from "./prepare-windows-signing.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const out = join(root, "dist", "app");
 const args = process.argv.slice(2);
+const reuseStaging = args.includes("--installer-only") || args.includes("--bundle-only");
 const step = (m) => console.log(`\n▸ ${m}`);
 const npm = (a, cwd = root) => execSync(`npm ${a.join(" ")}`, { cwd, stdio: "inherit" });
 
@@ -39,9 +45,14 @@ const installerName = brand("installerName");
 const version = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version;
 
 step(`Building ${productName} ${version}`);
-if (args.includes("--installer-only")) {
+const signer = createWindowsSigner(root, args.includes("--signed"), args.includes("--local-sign"));
+if (!signer) console.warn("Unsigned development build. Use npm run build:signed for a signed release.");
+if (reuseStaging) {
+  if (args.includes("--bundle-only") && !existsSync(join(root, "apps/desktop/src-tauri/target/release/Nexus.exe"))) throw new Error("Build the desktop app before retrying with --bundle-only.");
   if (!existsSync(join(out, "VERSION")) || !existsSync(join(out, "server", "main.mjs"))) throw new Error("Build dist/app before using --installer-only.");
   verifyNpm(join(out, "node"));
+  if (signer) prepareWindowsSigning(out);
+  signer?.sign(join(out, "helpers", "NexusProcess.exe"));
   execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `& { $ErrorActionPreference = 'Stop'; . '${join(out, "scripts/ensure-runtime.ps1").replaceAll("'", "''")}'; Assert-NexusNativeComponents -Path '${out.replaceAll("'", "''")}' }`], { stdio: "inherit", windowsHide: true });
 } else {
 rmSync(out, { recursive: true, force: true });
@@ -118,6 +129,7 @@ for (const tool of ["corepack"]) {
 for (const f of ["LICENSE"]) if (existsSync(join(nodeDir, f))) cpSync(join(nodeDir, f), join(out, "node", f));
 
 // ---------------------------------------------------------------- smoke test of the staged app
+if (signer) prepareWindowsSigning(out);
 step("Smoke test of the staged installation");
 verifyNpm(join(out, "node"));
 execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `& { . '${join(out, "scripts/ensure-runtime.ps1").replaceAll("'", "''")}'; Assert-NexusNativeComponents -Path '${out.replaceAll("'", "''")}' }`], { stdio: "inherit", windowsHide: true });
@@ -128,6 +140,7 @@ if (
   throw new Error("service-config.mjs is broken");
 }
 writeFileSync(join(out, "VERSION"), `${productName} ${version}\n`);
+signer?.sign(join(out, "helpers", "NexusProcess.exe"));
 
 // ---------------------------------------------------------------- portable copy
 // The same app folder plus start/stop scripts: runs from any folder or USB drive, nothing installed.
@@ -139,6 +152,7 @@ if (!args.includes("--skip-portable")) {
 }
 
 if (args.includes("--no-installer")) {
+  signer?.exportLocalTrust();
   console.log(`\n✔ Staged ${out}`);
   process.exit(0);
 }
@@ -162,6 +176,7 @@ const tauriConf = JSON.stringify({
     shortDescription: brand("tagline"),
     resources: { "../../../dist/app/": "app/" },
     windows: {
+      ...signer?.tauriConfig,
       nsis: {
         installMode: "perMachine",
         installerHooks: "installer-hooks.nsh",
@@ -172,7 +187,7 @@ const tauriConf = JSON.stringify({
     },
   },
 });
-execFileSync(process.execPath, [join(root, "node_modules/@tauri-apps/cli/tauri.js"), "build", "--config", tauriConf], {
+execFileSync(process.execPath, [join(root, "node_modules/@tauri-apps/cli/tauri.js"), args.includes("--bundle-only") ? "bundle" : "build", "--config", tauriConf], {
   cwd: join(root, "apps/desktop"),
   stdio: "inherit",
 });
@@ -180,6 +195,12 @@ execFileSync(process.execPath, [join(root, "node_modules/@tauri-apps/cli/tauri.j
 const bundleDir = join(root, "apps/desktop/src-tauri/target/release/bundle/nsis");
 const built = readdirSync(bundleDir).find((f) => f.endsWith(`_${version}_x64-setup.exe`));
 if (!built) throw new Error("The NSIS installer was not produced.");
+if (signer) {
+  signer.verify(join(out, "helpers", "NexusProcess.exe"));
+  signer.verify(join(root, "apps/desktop/src-tauri/target/release", `${conf.mainBinaryName}.exe`));
+  signer.verify(join(bundleDir, built));
+  signer.exportLocalTrust();
+}
 mkdirSync(join(root, "dist"), { recursive: true });
 const target = join(root, "dist", installerName);
 // Publish only after the new installer exists. Keep older executables outside dist.
@@ -191,4 +212,26 @@ if (previous.length) {
   console.log(`Previous installers archived: ${archive}`);
 }
 renameSync(join(bundleDir, built), target);
+const sha256 = async (file) => {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  return hash.digest("hex");
+};
+const portablePath = join(root, "dist", "NexusPortable.zip");
+writeFileSync(join(root, "dist", "RELEASE.json"), JSON.stringify({
+  installer: installerName,
+  sha256: await sha256(target),
+  verifiedAt: new Date().toISOString(),
+  verificationScope: signer ? "build and Authenticode signatures" : "build",
+  signing: signer ? {
+    kind: args.includes("--local-sign") ? "privately-trusted" : "configured-signer",
+    certificateThumbprint: process.env.NEXUS_SIGN_CERT_THUMBPRINT ?? null,
+    timestampRequired: true,
+  } : { kind: "unsigned" },
+  ...(existsSync(portablePath) ? {
+    portable: "NexusPortable.zip",
+    portableSha256: await sha256(portablePath),
+    portableRebuilt: !reuseStaging && !args.includes("--skip-portable"),
+  } : {}),
+}, null, 2) + "\n");
 console.log(`\n✔ ${target}`);

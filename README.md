@@ -79,6 +79,52 @@ npm run dev:ui
 
 ---
 
+## Windows code signing
+
+For PCs you own and manage, run `npm run build:local-signed`. This creates or reuses a
+non-exportable code-signing key in this Windows account, trusts its public certificate
+for this account (Windows asks for confirmation the first time), and signs the helper, desktop app, NSIS uninstaller, and installer
+with SHA-256 and a timestamp. The portable ZIP includes the signed helper. Existing
+portable folders and their data are preserved.
+
+Copy `dist/NexusSetup.exe` and the entire `dist/LocalSigning` folder to each PC.
+Open PowerShell **as administrator** in that folder and run:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Trust-NexusCertificate.ps1
+```
+
+Then run the installer. The script imports only the build's pinned public certificate
+into that PC's Root and TrustedPublisher certificate stores. Append `-Remove` to undo
+that trust. Use `-Scope CurrentUser -Remove` to remove the build account's separate
+user-scoped trust. The private key is never exported; keep the build PC/account for
+future updates. Local identity metadata is stored under `.nexus-dev/local-signing`.
+
+This is private trust, not a publicly verified publisher identity. SmartScreen can
+still warn, and Smart App Control may still block locally signed code. No Defender,
+SmartScreen, or Smart App Control setting is changed. The bootstrap command's
+execution-policy override applies only to that PowerShell process.
+
+For public distribution, use `npm run build:signed` with one of these configurations:
+
+- An existing code-signing certificate: set `NEXUS_SIGN_CERT_THUMBPRINT` and optionally
+  `NEXUS_SIGN_CERT_STORE` (`CurrentUser`, the default, or `LocalMachine`).
+- Azure Artifact Signing: set `NEXUS_SIGN_DLIB` to the x64 signing client DLL and
+  `NEXUS_SIGN_METADATA` to your account/profile metadata JSON. Complete publisher
+  identity validation, create a **Public Trust** certificate profile, and authenticate
+  with an identity assigned the Certificate Profile Signer role first.
+
+`NEXUS_SIGNTOOL` can specify the SDK's `signtool.exe`. `NEXUS_SIGN_TIMESTAMP_URL` can
+override the RFC 3161 server; defaults are Microsoft's service for Artifact Signing
+and DigiCert for certificate-store signing. Never put private keys or credentials in
+the repository. Configuration is checked before replacing staged output, signatures
+and timestamps are verified, and a failed signing step cannot publish a new installer.
+Ordinary builds without signing settings remain explicitly labeled development builds.
+
+See [Microsoft's signing setup](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart),
+[signing-client integration](https://learn.microsoft.com/en-us/azure/artifact-signing/how-to-signing-integrations),
+and [SmartScreen reputation](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation).
+
 ## How it's built
 
 ```
